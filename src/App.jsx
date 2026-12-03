@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { BrowserRouter as Router, Routes, Route, Navigate, useNavigate } from 'react-router-dom'
 import { AuthProvider, useAuth } from './hooks/useAuth'
 import ProtectedRoute from './components/auth/ProtectedRoute'
@@ -9,6 +10,7 @@ import { WalkerDashboard } from './components/walker/WalkerPages'
 import AdminPortal from './components/admin/AdminPages'
 import PrivacyPolicy from './components/legal/PrivacyPolicy'
 import TermsOfService from './components/legal/TermsOfService'
+import { startAutoSync, flush } from './lib/offlineWalks'
 
 function LoadingScreen() {
   return (
@@ -20,6 +22,10 @@ function LoadingScreen() {
 
 function AppRoutes() {
   const { user, role, loading } = useAuth()
+
+  // Walk saves made with no signal go out from any screen, not just My Walks.
+  useEffect(() => startAutoSync(), [])
+  useEffect(() => { if (user) flush() }, [user])
 
   if (loading) return <LoadingScreen />
 

@@ -6,6 +6,7 @@ import { useScreenParams } from '../../hooks/useScreenParams'
 import { COLORS as C } from '../../theme'
 import PortalHeader from '../shared/PortalHeader'
 import InstallBanner from '../shared/InstallBanner'
+import { queueStart, queueComplete, subscribe, getPending, getSyncError, flush } from '../../lib/offlineWalks'
 
 function formatTimer(seconds) {
   const h = Math.floor(seconds / 3600).toString().padStart(2, '0')
@@ -93,44 +94,29 @@ function ActiveWalkScreen({ walk, onComplete, onBack }) {
   }
 
   async function handleComplete() {
+    const completedAt = new Date().toISOString()
     setSaving(true)
     setCompleteError(null)
     clearInterval(intervalRef.current)
 
     try {
-      let photo_url = null
-      if (photoFile) {
-        const ext = photoFile.name.split('.').pop()
-        const path = `${walk.id}/${Date.now()}.${ext}`
-        const { data: uploadData } = await supabase.storage
-          .from('walk-photos')
-          .upload(path, photoFile)
-        if (uploadData) {
-          const { data: urlData } = supabase.storage
-            .from('walk-photos')
-            .getPublicUrl(path)
-          photo_url = urlData?.publicUrl || null
-        }
-      }
+      const photo = photoFile ? {
+        buffer: await photoFile.arrayBuffer(),
+        type: photoFile.type,
+        name: `${Date.now()}.${photoFile.name.split('.').pop()}`,
+      } : null
 
-      const { error: walkError } = await supabase.from('walks').update({
-        completed_at: new Date().toISOString(),
+      // Saved on the phone first, then sent to the database right away if
+      // there's signal, or later when there is. The client is notified by a
+      // database trigger on the walks table when completed_at reaches it.
+      await queueComplete({
+        walkId: walk.id,
+        requestId: walk.walk_request_id || null,
+        completedAt,
         duration: Math.floor(seconds / 60),
         notes: notes || null,
-        photo_url,
-      }).eq('id', walk.id)
-      if (walkError) throw walkError
-
-      if (walk.walk_request_id) {
-        const { error: reqError } = await supabase.from('walk_requests').update({
-          status: 'completed',
-          notes: notes || null,
-        }).eq('id', walk.walk_request_id)
-        if (reqError) throw reqError
-      }
-
-      // The client is notified automatically by a database trigger on the
-      // walks table (fires when completed_at is set).
+        photo,
+      })
 
       setSaving(false)
       setSaved(true)
@@ -138,7 +124,7 @@ function ActiveWalkScreen({ walk, onComplete, onBack }) {
     } catch (err) {
       console.error('Complete walk failed:', err)
       setSaving(false)
-      setCompleteError('Could not save this walk. Please check your connection and try again.')
+      setCompleteError('Could not save this walk on your phone. Please try again.')
     }
   }
 
@@ -150,7 +136,7 @@ function ActiveWalkScreen({ walk, onComplete, onBack }) {
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke={C.teal} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
           </div>
           <div style={{ fontWeight: 800, fontSize: '1.2rem', color: C.tealDark }}>Walk Complete!</div>
-          <div style={{ fontSize: '1rem', color: C.muted, marginTop: 6 }}>Client has been notified.</div>
+          <div style={{ fontSize: '1rem', color: C.muted, marginTop: 6 }}>The pet parent will be notified.</div>
         </div>
       </div>
     )
@@ -250,8 +236,25 @@ export function WalkerDashboard() {
   const [gateConsent, setGateConsent] = useState(false)
   const [gateSubmitting, setGateSubmitting] = useState(false)
   const [gateError, setGateError] = useState(null)
+  const [pending, setPending] = useState([])
+  const [syncError, setSyncError] = useState(null)
+  const [syncing, setSyncing] = useState(false)
 
   useEffect(() => { if (user?.id) fetchAll() }, [user?.id])
+
+  useEffect(() => {
+    let wasPending = 0
+    async function refresh() {
+      const list = await getPending()
+      setPending(list)
+      setSyncError(getSyncError())
+      // Something just reached the database: show the real saved walks.
+      if (list.length < wasPending) fetchAll(true)
+      wasPending = list.length
+    }
+    refresh()
+    return subscribe(refresh)
+  }, [user?.id])
 
   useEffect(() => {
     if (!user?.id) return
@@ -273,14 +276,18 @@ export function WalkerDashboard() {
     tomorrow.setDate(tomorrow.getDate() + 1)
     const tomorrowStr = tomorrow.toISOString().split('T')[0]
 
-    const [{ data: todayData }, { data: weekData }, { data: historyData }, { data: activeData }, { data: boardingData }, { data: myUser }] = await Promise.all([
-      supabase.from('walk_requests').select('*, dogs(name), clients(id, user_id, users(name, phone, sms_consent))').eq('assigned_walker_id', user.id).eq('preferred_date', today).in('status', ['assigned', 'confirmed', 'in_progress']).order('preferred_time', { ascending: true }),
+    const results = await Promise.all([
+      supabase.from('walk_requests').select('*, dogs(name, medical_needs, behavioral_notes), clients(id, user_id, access_instructions, users(name, phone, sms_consent))').eq('assigned_walker_id', user.id).eq('preferred_date', today).in('status', ['assigned', 'confirmed', 'in_progress']).order('preferred_time', { ascending: true }),
       supabase.from('walk_requests').select('*, dogs(name), clients(users(name))').eq('assigned_walker_id', user.id).gte('preferred_date', tomorrowStr).in('status', ['assigned', 'confirmed']).order('preferred_date', { ascending: true }).order('preferred_time', { ascending: true }),
       supabase.from('walks').select('*').eq('walker_id', user.id).not('completed_at', 'is', null).order('completed_at', { ascending: false }).limit(5),
       supabase.from('walks').select('*, walk_requests(dogs(name, medical_needs, behavioral_notes), clients(id, user_id, access_instructions, users(name, phone, sms_consent)))').eq('walker_id', user.id).is('completed_at', null).not('started_at', 'is', null).order('started_at', { ascending: true }),
       supabase.from('boarding_requests').select('*, dogs(name), clients(users(name))').eq('assigned_walker_id', user.id).in('status', ['assigned', 'confirmed']).order('check_in_date', { ascending: true }),
       supabase.from('users').select('phone, sms_consent').eq('id', user.id).single(),
     ])
+
+    // No signal: keep what's already on screen instead of blanking it out.
+    if (results.some(r => r.error)) { setLoading(false); return }
+    const [{ data: todayData }, { data: weekData }, { data: historyData }, { data: activeData }, { data: boardingData }, { data: myUser }] = results
 
     setPhoneRequired(!myUser?.phone || !myUser.phone.trim())
     setTodayWalks(todayData || [])
@@ -322,26 +329,50 @@ export function WalkerDashboard() {
   }
 
   async function startWalk(req) {
-    await supabase.from('walks').insert({
-      walker_id: user.id,
-      booking_id: null,
-      walk_request_id: req.id,
-      started_at: new Date().toISOString(),
-      notes: null,
+    // Saved on the phone first so it works with no signal. The client is
+    // notified by a database trigger on the walks table when started_at
+    // reaches it.
+    await queueStart({
+      walkId: crypto.randomUUID(),
+      walkerId: user.id,
+      requestId: req.id,
+      startedAt: new Date().toISOString(),
+      display: {
+        dog_name: req.dogs?.name,
+        dog_medical_needs: req.dogs?.medical_needs || null,
+        dog_behavioral_notes: req.dogs?.behavioral_notes || null,
+        client_name: req.clients?.users?.name,
+        access_instructions: req.clients?.access_instructions || null,
+      },
     })
-    await supabase.from('walk_requests').update({ status: 'in_progress' }).eq('id', req.id)
-    // The client is notified automatically by a database trigger on the
-    // walks table (fires when started_at is set).
-    fetchAll()
   }
 
-  const completingWalk = activeWalks.find(w => w.id === screen.get('walk')) || null
+  async function syncNow() {
+    setSyncing(true)
+    await flush()
+    setSyncing(false)
+  }
+
+  // Walks saved on the phone that haven't reached the database yet still
+  // show up in the right place.
+  const pendingStarts = pending.filter(a => a.type === 'start')
+  const pendingCompleteIds = new Set(pending.filter(a => a.type === 'complete').map(a => a.walkId))
+  const startedRequestIds = new Set(pending.map(a => a.requestId).filter(Boolean))
+  const shownActiveWalks = [
+    ...activeWalks,
+    ...pendingStarts
+      .filter(a => !activeWalks.some(w => w.id === a.walkId))
+      .map(a => ({ id: a.walkId, walk_request_id: a.requestId, started_at: a.startedAt, ...a.display })),
+  ].filter(w => !pendingCompleteIds.has(w.id))
+  const shownTodayWalks = todayWalks.filter(req => req.status !== 'in_progress' && !startedRequestIds.has(req.id))
+
+  const completingWalk = shownActiveWalks.find(w => w.id === screen.get('walk')) || null
   if (completingWalk) {
     return (
       <ActiveWalkScreen
         walk={completingWalk}
         onBack={() => back({ walk: null })}
-        onComplete={() => { back({ walk: null }); fetchAll() }}
+        onComplete={() => back({ walk: null })}
       />
     )
   }
@@ -404,22 +435,38 @@ export function WalkerDashboard() {
 
       <div style={{ padding: '8px 20px 0' }}>
 
-        {activeWalks.length > 0 && (
+        {pending.length > 0 && (
+          <div style={{ background: '#FFF8E1', border: '2px solid #B45309', borderRadius: 12, padding: '14px 16px', margin: '12px 0 4px' }}>
+            <div style={{ fontWeight: 800, fontSize: '1rem', color: '#4B3B0A' }}>
+              {pending.length} walk {pending.length === 1 ? 'update' : 'updates'} saved on this phone
+            </div>
+            <div style={{ fontSize: '1rem', color: '#4B3B0A', marginTop: 4, fontWeight: 600 }}>
+              {syncError
+                ? `Could not send: ${syncError}`
+                : 'They will send on their own when you have signal.'}
+            </div>
+            <button onClick={syncNow} disabled={syncing} style={{ marginTop: 10, width: '100%', padding: '11px', borderRadius: 10, border: 'none', background: syncing ? '#6B7280' : '#182B4A', color: 'white', fontFamily: 'Nunito, sans-serif', fontWeight: 800, fontSize: '1rem', cursor: syncing ? 'not-allowed' : 'pointer' }}>
+              {syncing ? 'Sending...' : 'Sync Now'}
+            </button>
+          </div>
+        )}
+
+        {shownActiveWalks.length > 0 && (
           <>
-            <SectionHeader title={`Active Walk${activeWalks.length > 1 ? 's' : ''}`} />
-            {activeWalks.map(walk => (
+            <SectionHeader title={`Active Walk${shownActiveWalks.length > 1 ? 's' : ''}`} />
+            {shownActiveWalks.map(walk => (
               <ActiveWalkCard key={walk.id} walk={walk} onComplete={w => go({ walk: w.id })} />
             ))}
           </>
         )}
 
         <SectionHeader title="Today" />
-        {todayWalks.filter(req => req.status !== 'in_progress').length === 0 ? (
+        {shownTodayWalks.length === 0 ? (
           <div style={{ background: 'white', borderRadius: 14, padding: '28px 20px', textAlign: 'center', boxShadow: '0 2px 8px rgba(45,52,54,0.07)' }}>
             <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke={C.teal} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ margin: '0 auto 8px', display: 'block' }}><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M9 15l2 2 4-4"/></svg>
             <p style={{ fontWeight: 700, color: C.charcoal, margin: 0 }}>No walks today</p>
           </div>
-        ) : todayWalks.filter(req => req.status !== 'in_progress').map(req => (
+        ) : shownTodayWalks.map(req => (
           <div key={req.id} style={{ background: 'white', borderRadius: 14, padding: 16, boxShadow: '0 2px 10px rgba(45,52,54,0.08)', marginBottom: 10 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
               <div>
