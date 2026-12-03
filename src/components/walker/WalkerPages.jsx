@@ -6,7 +6,7 @@ import { useScreenParams } from '../../hooks/useScreenParams'
 import { COLORS as C } from '../../theme'
 import PortalHeader from '../shared/PortalHeader'
 import InstallBanner from '../shared/InstallBanner'
-import { queueStart, queueComplete, subscribe, getPending, getSyncError, flush } from '../../lib/offlineWalks'
+import { queueStart, queueComplete, subscribe, getPending, getSyncError, getAllSent, clearAllSent, flush } from '../../lib/offlineWalks'
 
 function formatTimer(seconds) {
   const h = Math.floor(seconds / 3600).toString().padStart(2, '0')
@@ -239,6 +239,7 @@ export function WalkerDashboard() {
   const [pending, setPending] = useState([])
   const [syncError, setSyncError] = useState(null)
   const [syncing, setSyncing] = useState(false)
+  const [allSent, setAllSent] = useState(false)
 
   useEffect(() => { if (user?.id) fetchAll() }, [user?.id])
 
@@ -248,6 +249,7 @@ export function WalkerDashboard() {
       const list = await getPending()
       setPending(list)
       setSyncError(getSyncError())
+      setAllSent(!list.length && getAllSent())
       // Something just reached the database: show the real saved walks.
       if (list.length < wasPending) fetchAll(true)
       wasPending = list.length
@@ -447,6 +449,16 @@ export function WalkerDashboard() {
             </div>
             <button onClick={syncNow} disabled={syncing} style={{ marginTop: 10, width: '100%', padding: '11px', borderRadius: 10, border: 'none', background: syncing ? '#6B7280' : '#182B4A', color: 'white', fontFamily: 'Nunito, sans-serif', fontWeight: 800, fontSize: '1rem', cursor: syncing ? 'not-allowed' : 'pointer' }}>
               {syncing ? 'Sending...' : 'Sync Now'}
+            </button>
+          </div>
+        )}
+
+        {allSent && (
+          <div style={{ background: '#D1FAE5', border: '2px solid #065F46', borderRadius: 12, padding: '14px 16px', margin: '12px 0 4px', display: 'flex', alignItems: 'center', gap: 12 }}>
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#065F46" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}><polyline points="20 6 9 17 4 12"/></svg>
+            <div style={{ flex: 1, fontWeight: 800, fontSize: '1.05rem', color: '#064E3B' }}>All walks sent</div>
+            <button onClick={clearAllSent} style={{ background: '#065F46', color: 'white', border: 'none', borderRadius: 10, padding: '9px 18px', fontFamily: 'Nunito, sans-serif', fontWeight: 800, fontSize: '1rem', cursor: 'pointer' }}>
+              OK
             </button>
           </div>
         )}

@@ -9,6 +9,16 @@ import { supabase } from './supabase'
 const DB_NAME = 'fetchus-offline'
 const STORE = 'walk_actions'
 const RETRY_MS = 30000
+const SENT_KEY = 'fetchus_walks_sent'
+const WAITED_KEY = 'fetchus_walks_waited'
+
+function setFlag(key, on) {
+  try { on ? localStorage.setItem(key, '1') : localStorage.removeItem(key) } catch { /* storage unavailable */ }
+}
+
+function hasFlag(key) {
+  try { return localStorage.getItem(key) === '1' } catch { return false }
+}
 
 let dbPromise = null
 let flushing = null
@@ -54,6 +64,19 @@ export async function getPending() {
 
 export function getSyncError() {
   return lastError
+}
+
+// Set when saves that had to wait on the phone have all gone through, so
+// the walker sees a clear "All walks sent" instead of the box just vanishing.
+// Kept until she taps OK, even if it went through while she was elsewhere.
+// Saves that go straight through with good signal don't show it.
+export function getAllSent() {
+  return hasFlag(SENT_KEY)
+}
+
+export function clearAllSent() {
+  setFlag(SENT_KEY, false)
+  notify()
 }
 
 async function add(action) {
@@ -136,19 +159,26 @@ async function runFlush() {
   const { data: { session } } = await supabase.auth.getSession()
   if (!session) return false
 
+  let sent = 0
   for (const action of await getPending()) {
     try {
       await send(action)
     } catch (err) {
       // Stop here so the saves still go out in the order they were tapped.
       lastError = isNetworkError(err) ? null : (err.message || 'Unknown error')
+      setFlag(WAITED_KEY, true)
       if (lastError) console.error('Walk sync failed:', err)
       notify()
       return false
     }
     await remove(action.seq)
+    sent++
   }
   lastError = null
+  if (sent && hasFlag(WAITED_KEY)) {
+    setFlag(SENT_KEY, true)
+    setFlag(WAITED_KEY, false)
+  }
   notify()
   return true
 }
